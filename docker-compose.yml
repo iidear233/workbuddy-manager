@@ -115,6 +115,8 @@ services:
       WB_HTTP_PROXY: ${WB_HTTP_PROXY:-}
       # 一键更新的下载代理（可选，只认 http/https）
       WB_UPDATE_PROXY: ${WB_UPDATE_PROXY:-}
+      # manager 系统更新从该仓库的 Releases 检查并下载；fork 默认指向适配仓库。
+      WB_MANAGER_REPO: ${WB_MANAGER_REPO:-iidear233/workbuddy-manager}
       # GitHub 镜像加速（可选，issue #216）：国内机器直连 GitHub 超时时填基址，
       # 例如 https://gh-proxy.com/ 。版本检测与发布包下载先走镜像，失败回退直连。
       WB_GITHUB_MIRROR: ${WB_GITHUB_MIRROR:-}

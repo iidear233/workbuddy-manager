@@ -1,0 +1,306 @@
+name: Build and sync ARMv7
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: armv7-release-sync
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+      mirror: ${{ steps.release.outputs.mirror }}
+      build: ${{ steps.release.outputs.build }}
+    steps:
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve upstream release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="$(gh api repos/ithtelab/workbuddy-manager/releases/latest --jq .tag_name)"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]; then
+            echo "::error::Unsupported release tag: $TAG"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          ASSET="workbuddy-manager-${TAG}.tar.gz"
+          RELEASE_JSON="$(gh api "repos/ithtelab/workbuddy-manager/releases/tags/${TAG}")"
+          DIGEST="$(printf '%s' "$RELEASE_JSON" | jq -r --arg name "$ASSET" '.assets[] | select(.name == $name) | .digest')"
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Upstream release has no SHA-256 digest for $ASSET"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null
+          has_armv7() {
+            docker buildx imagetools inspect "$1" 2>/dev/null \
+              | grep -Eq 'linux/arm.*v7|linux/arm/v7'
+          }
+          BUILD=false
+          if ! has_armv7 "ghcr.io/${OWNER}/workbuddy-manager:${VERSION}-armv7" \
+             || ! has_armv7 "ghcr.io/${OWNER}/workbuddy2api:${VERSION}-armv7"; then
+            BUILD=true
+          fi
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+
+          MIRROR=true
+          if FORK_RELEASE="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2>/dev/null)"; then
+            HAS_PACKAGE="$(printf '%s' "$FORK_RELEASE" | jq -r --arg name "$ASSET" '[.assets[].name] | index($name) != null')"
+            HAS_SUMS="$(printf '%s' "$FORK_RELEASE" | jq -r '[.assets[].name] | index("SHA256SUMS") != null')"
+            IS_DRAFT="$(printf '%s' "$FORK_RELEASE" | jq -r '.draft')"
+            if [[ "$HAS_PACKAGE" == true && "$HAS_SUMS" == true && "$IS_DRAFT" == false ]]; then
+              CHECK_DIR="$RUNNER_TEMP/fork-release-check"
+              mkdir -p "$CHECK_DIR"
+              if gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+                   --pattern "$ASSET" --pattern SHA256SUMS --dir "$CHECK_DIR" >/dev/null 2>&1 \
+                 && (cd "$CHECK_DIR" && sha256sum -c SHA256SUMS >/dev/null 2>&1) \
+                 && [[ "$(tar -xOzf "$CHECK_DIR/$ASSET" "workbuddy-manager-${TAG}/.version" 2>/dev/null | tr -d '\r\n')" == "$TAG" ]]; then
+                MIRROR=false
+              fi
+            fi
+          fi
+          echo "mirror=$MIRROR" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: detect
+    if: needs.detect.outputs.mirror == 'true' || needs.detect.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download, verify, and adapt upstream release package
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.detect.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ASSET="workbuddy-manager-${TAG}.tar.gz"
+          mkdir -p release-assets release package
+          gh release download "$TAG" --repo ithtelab/workbuddy-manager \
+            --pattern "$ASSET" --dir release-assets
+          EXPECTED="$(gh api "repos/ithtelab/workbuddy-manager/releases/tags/${TAG}" \
+            --jq ".assets[] | select(.name == \"${ASSET}\") | .digest" | sed 's/^sha256://')"
+          ACTUAL="$(sha256sum "release-assets/${ASSET}" | cut -d' ' -f1)"
+          if [ -z "$EXPECTED" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
+            echo "::error::Upstream release package SHA-256 mismatch"
+            exit 1
+          fi
+          python3 - "$ASSET" "$TAG" <<'PY'
+          import pathlib
+          import sys
+          import tarfile
+
+          archive = tarfile.open(f'release-assets/{sys.argv[1]}', 'r:gz')
+          expected_root = f'workbuddy-manager-{sys.argv[2]}'
+          for member in archive.getmembers():
+              path = pathlib.PurePosixPath(member.name)
+              if path.is_absolute() or '..' in path.parts or '\\' in member.name:
+                  raise SystemExit(f'Unsafe archive path: {member.name!r}')
+              if not path.parts or path.parts[0] != expected_root:
+                  raise SystemExit(f'Unexpected archive root: {member.name!r}')
+              if member.issym() or member.islnk():
+                  raise SystemExit(f'Archive links are not allowed: {member.name!r}')
+              if not (member.isfile() or member.isdir()):
+                  raise SystemExit(f'Unsupported archive member type: {member.name!r}')
+          archive.close()
+          PY
+          tar --no-same-owner --no-same-permissions -xzf "release-assets/${ASSET}" -C release --strip-components=1
+          test -f release/server/requirements.txt
+          test -f release/web/out/index.html
+          test -f release/deploy/update.py
+          test -f release/server/deploy/update.py
+          test -f release/server/services/updater.py
+          test -f release/.version
+          if [[ "$(tr -d '\r\n' < release/.version)" != "$TAG" ]]; then
+            echo "::error::Release archive version does not match tag $TAG"
+            exit 1
+          fi
+          test -f release/upstream/go.mod
+          test -s release/upstream/.upstream-id
+          mkdir -p release/armv7
+          cp armv7/wb2api-healthcheck.py release/armv7/wb2api-healthcheck.py
+          echo "Verified $ASSET ($ACTUAL)"
+          python3 - <<'PY'
+          from pathlib import Path
+          paths = [
+              Path('release/deploy/update.py'),
+              Path('release/server/deploy/update.py'),
+              Path('release/server/services/updater.py'),
+          ]
+          old = "'ithtelab/workbuddy-manager'"
+          new = "'iidear233/workbuddy-manager'"
+          for path in paths:
+              text = path.read_text(encoding='utf-8')
+              if text.count(old) != 1:
+                  raise SystemExit(f'{path}: expected exactly one upstream repo default')
+              path.write_text(text.replace(old, new), encoding='utf-8')
+          PY
+          python3 -m compileall -q release/server release/deploy
+
+          STAGE="workbuddy-manager-${TAG}"
+          mkdir "package/${STAGE}"
+          cp -a release/. "package/${STAGE}/"
+          tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+            --format=gnu -cf - -C package "$STAGE" | gzip -n -9 > "release-assets/${ASSET}"
+          FORK_SHA="$(sha256sum "release-assets/${ASSET}" | cut -d' ' -f1)"
+          echo "$FORK_SHA  ${ASSET}" > release-assets/SHA256SUMS
+
+          gh api "repos/ithtelab/workbuddy-manager/releases/tags/${TAG}" --jq .body > release-notes.md
+          python3 - "$FORK_SHA" "$ASSET" <<'PY'
+          import re, sys
+          from pathlib import Path
+          digest, asset = sys.argv[1:]
+          path = Path('release-notes.md')
+          text = path.read_text(encoding='utf-8')
+          text = re.sub(r'(?ms)^### 产物校验.*?(?=^<!-- upstream-id:|^---\s*$|\Z)', '', text)
+          text += (f'\n\n---\n\n### ARMv7 fork package SHA-256\n\n'
+                   f'```\n{digest}  {asset}\n```\n')
+          path.write_text(text, encoding='utf-8')
+          PY
+          echo "Verified upstream digest and created fork package ($FORK_SHA)"
+
+      - name: Mirror adapted release into this fork
+        if: needs.detect.outputs.mirror == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.detect.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ASSET="workbuddy-manager-${TAG}.tar.gz"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" \
+              "release-assets/${ASSET}" release-assets/SHA256SUMS --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --draft=false --latest --notes-file release-notes.md
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" \
+              --latest --notes-file release-notes.md "release-assets/${ASSET}" release-assets/SHA256SUMS
+          fi
+          echo "Published adapted source package $TAG in $GITHUB_REPOSITORY"
+
+      - name: Set up Go
+        if: needs.detect.outputs.build == 'true'
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: release/upstream/go.mod
+          cache-dependency-path: release/upstream/go.sum
+
+      - name: Cross-compile workbuddy2api for ARMv7
+        if: needs.detect.outputs.build == 'true'
+        working-directory: release/upstream
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: arm
+          GOARM: '7'
+        run: go build -trimpath -ldflags='-s -w' -o ../armv7/wb2api-armv7 ./cmd/server
+
+      - name: Set up QEMU and Buildx
+        if: needs.detect.outputs.build == 'true'
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        if: needs.detect.outputs.build == 'true'
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        if: needs.detect.outputs.build == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push workbuddy2api ARMv7 image
+        if: needs.detect.outputs.build == 'true'
+        env:
+          OWNER: ${{ github.repository_owner }}
+          VERSION: ${{ needs.detect.outputs.version }}
+        run: |
+          set -euo pipefail
+          OWNER="${OWNER,,}"
+          docker buildx build --platform linux/arm/v7 \
+            -f armv7/Dockerfile.wb2api \
+            -t "ghcr.io/${OWNER}/workbuddy2api:${VERSION}-armv7" \
+            -t "ghcr.io/${OWNER}/workbuddy2api:latest-armv7" \
+            --provenance=false --cache-from type=gha,scope=workbuddy2api-armv7 \
+            --cache-to type=gha,scope=workbuddy2api-armv7,mode=max --push release
+
+      - name: Build and push Manager ARMv7 image
+        if: needs.detect.outputs.build == 'true'
+        env:
+          OWNER: ${{ github.repository_owner }}
+          VERSION: ${{ needs.detect.outputs.version }}
+        run: |
+          set -euo pipefail
+          OWNER="${OWNER,,}"
+          mkdir -p release/armv7
+          cp armv7/Dockerfile.manager release/armv7/Dockerfile.manager
+          cp armv7/wb2api-healthcheck.py release/armv7/wb2api-healthcheck.py
+          docker buildx build --platform linux/arm/v7 \
+            -f armv7/Dockerfile.manager \
+            -t "ghcr.io/${OWNER}/workbuddy-manager:${VERSION}-armv7" \
+            -t "ghcr.io/${OWNER}/workbuddy-manager:latest-armv7" \
+            --provenance=false --cache-from type=gha,scope=manager-armv7 \
+            --cache-to type=gha,scope=manager-armv7,mode=max --push release
+
+      - name: Verify ARMv7 manifests
+        if: needs.detect.outputs.build == 'true'
+        env:
+          OWNER: ${{ github.repository_owner }}
+          VERSION: ${{ needs.detect.outputs.version }}
+        run: |
+          set -euo pipefail
+          OWNER="${OWNER,,}"
+          for image in workbuddy-manager workbuddy2api; do
+            docker buildx imagetools inspect "ghcr.io/${OWNER}/${image}:${VERSION}-armv7" \
+              | grep -E 'linux/arm.*v7|linux/arm/v7' || {
+                echo "::error::${image} manifest does not show ARMv7"
+                exit 1
+              }
+          done
+
+      - name: Summary
+        env:
+          OWNER: ${{ github.repository_owner }}
+          TAG: ${{ needs.detect.outputs.tag }}
+          VERSION: ${{ needs.detect.outputs.version }}
+          MIRRORED: ${{ needs.detect.outputs.mirror }}
+          BUILT: ${{ needs.detect.outputs.build }}
+        run: |
+          OWNER="${OWNER,,}"
+          {
+            echo "## WorkBuddy ${TAG}"
+            echo "- Fork Release mirrored: ${MIRRORED}"
+            echo "- ARMv7 images built: ${BUILT}"
+            echo "- Manager: ghcr.io/${OWNER}/workbuddy-manager:${VERSION}-armv7"
+            echo "- Upstream: ghcr.io/${OWNER}/workbuddy2api:${VERSION}-armv7"
+          } >> "$GITHUB_STEP_SUMMARY"

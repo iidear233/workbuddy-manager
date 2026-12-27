@@ -1,0 +1,47 @@
+FROM python:3.11-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    WB_RUN_MODE=docker \
+    WB_MANAGER_HOST=0.0.0.0 \
+    WB_MANAGER_PORT=7864 \
+    WB_INSTALL_DIR=/app \
+    WB_DATA_DIR=/app/data \
+    WB_STATIC_DIR=/app/web/out \
+    WB_AUTH_DIR=/opt/workbuddy2api/auths \
+    WB_UPSTREAM_CONFIG=/opt/workbuddy2api/config.json \
+    WB2API_BASE=http://127.0.0.1:7863 \
+    WB_BASE_PATH="" \
+    WB_MANAGER_REPO=iidear233/workbuddy-manager \
+    PYTHONUSERBASE=/app/.local \
+    TZ=Asia/Shanghai
+
+COPY server/requirements.txt /app/server/requirements.txt
+RUN sed -i 's/^psycopg\[binary\]>=3.1$/psycopg>=3.1/' /app/server/requirements.txt \
+ && pip install --no-cache-dir --retries 5 --timeout 120 \
+      --index-url https://pypi.org/simple \
+      --extra-index-url https://www.piwheels.org/simple \
+      -r /app/server/requirements.txt
+
+RUN ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && echo Asia/Shanghai > /etc/timezone
+
+WORKDIR /app
+COPY server /app/server
+COPY web/out /app/web/out
+COPY deploy /app/deploy
+COPY upstream/scripts /app/upstream/scripts
+COPY upstream/config.example.json /app/upstream/config.example.json
+
+RUN groupadd -g 10001 app \
+ && useradd -u 10001 -g app -d /app -s /bin/bash app \
+ && mkdir -p /app/data /app/.local /opt/workbuddy2api/auths \
+ && chmod +x /app/deploy/docker-entrypoint.sh \
+ && sed -i 's/\r$//' /app/deploy/docker-entrypoint.sh \
+ && chown -R 10001:10001 /app /opt/workbuddy2api
+
+EXPOSE 7864
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:7864/api/healthz',timeout=4).status==200 else 1)"
+
+CMD ["python", "-m", "uvicorn", "server.main:app", "--host", "0.0.0.0", "--port", "7864", "--timeout-graceful-shutdown", "20"]

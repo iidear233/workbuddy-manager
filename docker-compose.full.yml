@@ -35,7 +35,7 @@
 
 services:
   workbuddy-manager:
-    image: ${WB_MANAGER_IMAGE:-ghcr.io/ithtelab/workbuddy-manager:latest}
+    image: ${WB_MANAGER_IMAGE:-ghcr.io/iidear233/workbuddy-manager:latest-armv7}
     container_name: workbuddy-manager
     restart: unless-stopped
     environment:
@@ -79,6 +79,8 @@ services:
       # 达到上限后登录接口在密码校验前直接 429，窗口结束自动恢复。
       WB_LOGIN_RATE_MAX: ${WB_LOGIN_RATE_MAX:-}
       WB_LOGIN_RATE_WINDOW: ${WB_LOGIN_RATE_WINDOW:-}
+      # manager 系统更新检查与下载的 GitHub owner/repo；适配 fork 默认指向本 fork。
+      WB_MANAGER_REPO: ${WB_MANAGER_REPO:-iidear233/workbuddy-manager}
       # 一键更新的下载代理 / GitHub 镜像加速（国内机器建议填后者）
       WB_UPDATE_PROXY: ${WB_UPDATE_PROXY:-}
       WB_GITHUB_MIRROR: ${WB_GITHUB_MIRROR:-}
@@ -129,7 +131,7 @@ services:
       start_period: 10s
 
   workbuddy2api:
-    image: ${WB_UPSTREAM_IMAGE:-ghcr.io/ithtelab/workbuddy2api:latest}
+    image: ${WB_UPSTREAM_IMAGE:-ghcr.io/iidear233/workbuddy2api:latest-armv7}
     container_name: workbuddy2api
     restart: unless-stopped
     # 等管理端健康后再起：管理端会在启动时生成 config.json 与 auths/、data/ 目录，
@@ -143,10 +145,8 @@ services:
     # 相对的是**工作目录**；把它指到数据目录，配置、账号、状态就都落在同一处，
     # 也与管理端的 WB_AUTH_DIR / WB_UPSTREAM_CONFIG 完全一致。
     working_dir: /conf
-    # 必须覆盖 entrypoint 而不是 command：上游镜像的 ENTRYPOINT 已经是
-    # ["/app/wb2api", "-config", "/app/config.json"]，写 command 只会变成它的**追加
-    # 参数**，实际执行成 `wb2api -config /app/config.json /app/wb2api -config ...`，
-    # 读的还是镜像里那份示例配置。
+    # 兼容上游镜像的默认 /app/config.json 与 fork ARMv7 镜像的 /conf/config.json；
+    # 显式覆盖 entrypoint 才能让两者读取同一个共享配置目录。
     entrypoint: ["/app/wb2api", "-config", "/conf/config.json"]
     volumes:
       # 只挂这一个目录：config.json、auths/、data/ 全在里面。

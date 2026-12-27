@@ -485,6 +485,35 @@ location /workbuddy-manager/ {
 部署后有两种更新方式，**都不需要重新执行安装脚本**。（下面两条都是按**宿主安装**
 写的；容器部署请看本节末尾的「容器（Docker Compose）部署的更新」。）
 
+### ARMv7 fork：更新来源与镜像
+
+这个 fork 的“设置 → 系统更新”检查 `iidear233/workbuddy-manager` 的 Releases。
+Actions 每 6 小时检查一次上游正式版；发现新版本时会验证上游 tar.gz 的 SHA-256，
+将 fork 更新器默认指向本 fork，重新生成带校验和的 ARMv7 兼容发布包并发布到 fork。
+因此网页的一键更新仍使用原有更新流程，账号授权、配置和数据目录保留。
+
+ARMv7 容器镜像由同一工作流在 GitHub-hosted runner 上交叉构建，不在低配服务器上编译：
+
+```text
+ghcr.io/iidear233/workbuddy-manager:<版本>-armv7
+ghcr.io/iidear233/workbuddy-manager:latest-armv7
+ghcr.io/iidear233/workbuddy2api:<版本>-armv7
+ghcr.io/iidear233/workbuddy2api:latest-armv7
+```
+
+建议先用版本 tag 验证，再选择滚动 tag。Docker 部署的镜像更新需要在宿主机拉取并重建容器；
+Manager 面板的源码更新按钮不会替换 GHCR 镜像，容器重建也会丢弃容器可写层中的源码改动。
+使用完整 Compose 时，fork 的 `docker-compose.full.yml` 默认指向 `latest-armv7`；升级后执行：
+
+```bash
+docker compose -f docker-compose.full.yml pull
+docker compose -f docker-compose.full.yml up -d
+```
+
+可在 `.env` 中将 `WB_MANAGER_IMAGE` 和 `WB_UPSTREAM_IMAGE` 固定为同一版本的
+`<版本>-armv7` tag。若要让源码/Release 更新指向其他仓库，设置 `WB_MANAGER_REPO=owner/repo`。
+ARMv7 镜像首次成功构建并确认 GHCR 包为公开后，才能从未登录服务器拉取。
+
 ### 方式一：网页一键更新（推荐）
 
 登录后进入 **设置 → 系统更新**，选择：
