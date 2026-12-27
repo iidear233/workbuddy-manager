@@ -145,8 +145,8 @@ services:
     # 相对的是**工作目录**；把它指到数据目录，配置、账号、状态就都落在同一处，
     # 也与管理端的 WB_AUTH_DIR / WB_UPSTREAM_CONFIG 完全一致。
     working_dir: /conf
-    # 兼容上游镜像的默认 /app/config.json 与 fork ARMv7 镜像的 /conf/config.json；
-    # 显式覆盖 entrypoint 才能让两者读取同一个共享配置目录。
+    # 上游和 fork ARMv7 镜像默认均读取 /app/config.json；
+    # 显式覆盖 entrypoint 才能让上游读取这个共享 /conf 配置目录。
     entrypoint: ["/app/wb2api", "-config", "/conf/config.json"]
     volumes:
       # 只挂这一个目录：config.json、auths/、data/ 全在里面。

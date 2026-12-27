@@ -146,7 +146,10 @@ jobs:
             exit 1
           fi
           test -f release/upstream/go.mod
-          test -s release/upstream/.upstream-id
+          if ! grep -Eq '^[0-9a-f]{64}$' release/upstream/.upstream-id; then
+            echo "::error::Invalid upstream source identifier"
+            exit 1
+          fi
           mkdir -p release/armv7
           cp armv7/wb2api-healthcheck.py release/armv7/wb2api-healthcheck.py
           echo "Verified $ASSET ($ACTUAL)"
@@ -176,13 +179,21 @@ jobs:
           echo "$FORK_SHA  ${ASSET}" > release-assets/SHA256SUMS
 
           gh api "repos/ithtelab/workbuddy-manager/releases/tags/${TAG}" --jq .body > release-notes.md
-          python3 - "$FORK_SHA" "$ASSET" <<'PY'
+          python3 - "$FORK_SHA" "$ASSET" "$TAG" <<'PY'
           import re, sys
           from pathlib import Path
-          digest, asset = sys.argv[1:]
+          digest, asset, tag = sys.argv[1:]
           path = Path('release-notes.md')
           text = path.read_text(encoding='utf-8')
           text = re.sub(r'(?ms)^### 产物校验.*?(?=^<!-- upstream-id:|^---\s*$|\Z)', '', text)
+          text = re.sub(r'(?ms)^ZIP 和 Windows 安装器的 SHA-256 如下。\s*```.*?```\s*', '', text)
+          text = re.sub(
+              r'(?m)^请从 \[官方发布页\].*$',
+              f'请从 [本 fork 发布页](https://github.com/iidear233/workbuddy-manager/releases/tag/{tag}) 下载 ARMv7 兼容包。此重打包版本不附带上游签名文件；更新器会核对 GitHub asset 的文件大小和 SHA-256。请勿关闭完整性校验。',
+              text,
+          )
+          if '另附 `.tar.gz.sig`' in text or 'ZIP 和 Windows 安装器的 SHA-256 如下。' in text:
+              raise SystemExit('Upstream-only signature or asset notes remain in fork release notes')
           text += (f'\n\n---\n\n### ARMv7 fork package SHA-256\n\n'
                    f'```\n{digest}  {asset}\n```\n')
           path.write_text(text, encoding='utf-8')
