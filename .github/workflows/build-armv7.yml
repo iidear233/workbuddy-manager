@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: '17 */6 * * *'
   workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: '强制重建当前上游版本的 ARMv7 镜像并重新镜像 fork Release'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -38,6 +44,7 @@ jobs:
         id: release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild || 'false' }}
         run: |
           set -euo pipefail
           TAG="$(gh api repos/ithtelab/workbuddy-manager/releases/latest --jq .tag_name)"
@@ -61,18 +68,22 @@ jobs:
           echo "registry=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
 
           MIRROR=true
-          if FORK_RELEASE="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2>/dev/null)"; then
-            HAS_PACKAGE="$(printf '%s' "$FORK_RELEASE" | jq -r --arg name "$ASSET" '[.assets[].name] | index($name) != null')"
-            HAS_SUMS="$(printf '%s' "$FORK_RELEASE" | jq -r '[.assets[].name] | index("SHA256SUMS") != null')"
-            IS_DRAFT="$(printf '%s' "$FORK_RELEASE" | jq -r '.draft')"
-            if [[ "$HAS_PACKAGE" == true && "$HAS_SUMS" == true && "$IS_DRAFT" == false ]]; then
-              CHECK_DIR="$RUNNER_TEMP/fork-release-check"
-              mkdir -p "$CHECK_DIR"
-              if gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
-                   --pattern "$ASSET" --pattern SHA256SUMS --dir "$CHECK_DIR" >/dev/null 2>&1 \
-                 && (cd "$CHECK_DIR" && sha256sum -c SHA256SUMS >/dev/null 2>&1) \
-                 && [[ "$(tar -xOzf "$CHECK_DIR/$ASSET" "workbuddy-manager-${TAG}/.version" 2>/dev/null | tr -d '\r\n')" == "$TAG" ]]; then
-                MIRROR=false
+          if [[ "${FORCE_REBUILD:-false}" == "true" ]]; then
+            echo "force_rebuild requested; rebuilding current upstream version" >&2
+          else
+            if FORK_RELEASE="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2>/dev/null)"; then
+              HAS_PACKAGE="$(printf '%s' "$FORK_RELEASE" | jq -r --arg name "$ASSET" '[.assets[].name] | index($name) != null')"
+              HAS_SUMS="$(printf '%s' "$FORK_RELEASE" | jq -r '[.assets[].name] | index("SHA256SUMS") != null')"
+              IS_DRAFT="$(printf '%s' "$FORK_RELEASE" | jq -r '.draft')"
+              if [[ "$HAS_PACKAGE" == true && "$HAS_SUMS" == true && "$IS_DRAFT" == false ]]; then
+                CHECK_DIR="$RUNNER_TEMP/fork-release-check"
+                mkdir -p "$CHECK_DIR"
+                if gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+                     --pattern "$ASSET" --pattern SHA256SUMS --dir "$CHECK_DIR" >/dev/null 2>&1 \
+                   && (cd "$CHECK_DIR" && sha256sum -c SHA256SUMS >/dev/null 2>&1) \
+                   && [[ "$(tar -xOzf "$CHECK_DIR/$ASSET" "workbuddy-manager-${TAG}/.version" 2>/dev/null | tr -d '\r\n')" == "$TAG" ]]; then
+                  MIRROR=false
+                fi
               fi
             fi
           fi
@@ -85,14 +96,19 @@ jobs:
           VERSION: ${{ steps.release.outputs.version }}
           UPSTREAM_ID: ${{ steps.release.outputs.upstream_id }}
           MODE: detect
+          FORCE_REBUILD: ${{ inputs.force_rebuild || 'false' }}
         run: &check_images |
           set -euo pipefail
-          # 单平台 manifest 的默认文本不含平台；从镜像配置读取架构和网关标记。
+          if [[ "${FORCE_REBUILD:-false}" == "true" && "$MODE" == "detect" ]]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # 单平台 manifest 的默认文本不含平台；从镜像配置读取架构和上游标记。
           image_digest() {
             docker buildx imagetools inspect "$REGISTRY/$1:$2" --format '{{json .}}' \
               | jq -er --arg name "$1" --arg id "$UPSTREAM_ID" '
                   select(.image.os == "linux" and .image.architecture == "arm" and .image.variant == "v7")
-                  | select($name != "workbuddy2api" or .image.config.Labels["dev.workbuddy.upstream-id"] == $id)
+                  | select(.image.config.Labels["dev.workbuddy.upstream-id"] == $id)
                   | .manifest.digest | select(test("^sha256:[0-9a-f]{64}$"))'
           }
           invalid_image() {
@@ -185,32 +201,15 @@ jobs:
             echo "::error::Invalid upstream source identifier"
             exit 1
           fi
-          mkdir -p release/armv7
+          mkdir -p release/armv7 release/server/services release/server/deploy
           cp armv7/wb2api-healthcheck.py release/armv7/wb2api-healthcheck.py
           cp docker-compose.full.yml release/docker-compose.full.yml
+          cp armv7/image_update.py release/server/services/image_update.py
+          cp armv7/image_update_helper.py release/server/deploy/image_update_helper.py
           echo "Verified $ASSET ($ACTUAL)"
-          python3 -I - <<'PY'
-          from pathlib import Path
-          paths = [
-              Path('release/deploy/update.py'),
-              Path('release/server/deploy/update.py'),
-              Path('release/server/services/updater.py'),
-          ]
-          old = "'ithtelab/workbuddy-manager'"
-          new = "'iidear233/workbuddy-manager'"
-          for path in paths:
-              text = path.read_text(encoding='utf-8')
-              if text.count(old) != 1:
-                  raise SystemExit(f'{path}: expected exactly one upstream repo default')
-              path.write_text(text.replace(old, new), encoding='utf-8')
-          # ARMv7 使用镜像的 libpq5；更新时也要使用相同的依赖，不能回退到现场编译。
-          req = Path('release/server/requirements.txt')
-          text = req.read_text(encoding='utf-8')
-          if text.count('psycopg[binary]>=') != 1:
-              raise SystemExit('Check ARMv7 psycopg requirements against the upstream release')
-          req.write_text(text.replace('psycopg[binary]>=', 'psycopg>='), encoding='utf-8')
-          PY
+          python3 -I armv7/patch_release.py release
           python3 -I -X pycache_prefix="$RUNNER_TEMP/pycache" -m compileall -q release/server release/deploy
+          python3 -I -B armv7/tests/test_image_update.py
 
           STAGE="workbuddy-manager-${TAG}"
           mkdir "package/${STAGE}"
@@ -239,8 +238,10 @@ jobs:
           notes = (f'{changelog.rstrip()}\n\n---\n\n### ARMv7 容器升级\n\n'
                    '保留原数据目录和环境变量，使用 docker-compose.full.yml 依次执行 '
                    '`docker-compose -f docker-compose.full.yml pull` 和 '
-                   '`docker-compose -f docker-compose.full.yml up -d --no-build`。'
-                   '面板更新不会替换容器镜像。\n\n'
+                   '`docker-compose -f docker-compose.full.yml up -d --no-build`。\n\n'
+                   '若在管理端容器上启用 `WB_DOCKER_SOCKET=/var/run/docker.sock`，面板「全部更新」'
+                   '会通过一次性辅助容器拉取并校验 ARMv7 预编译镜像、更新 `.env` 标签、重建目标容器并'
+                   '等待恢复健康；失败时回滚旧镜像。未启用 socket 时请继续在宿主机拉取镜像升级。\n\n'
                    f'### 产物校验（sha256）\n\n```\n{digest}  {asset}\n```\n\n'
                    f'<!-- upstream-id: {source_id} -->\n')
           path.write_text(notes, encoding='utf-8')
@@ -306,6 +307,7 @@ jobs:
           file: armv7/Dockerfile.manager
           platforms: linux/arm/v7
           tags: ${{ needs.detect.outputs.registry }}/workbuddy-manager:${{ needs.detect.outputs.version }}-armv7
+          labels: dev.workbuddy.upstream-id=${{ steps.package.outputs.upstream_id }}
           provenance: false
           cache-from: type=gha,scope=manager-armv7
           cache-to: type=gha,scope=manager-armv7,mode=max
@@ -320,7 +322,7 @@ jobs:
         run: *check_images
 
       - name: Mirror adapted release into this fork
-        if: needs.detect.outputs.mirror == 'true'
+        if: needs.detect.outputs.mirror == 'true' || needs.detect.outputs.build == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.detect.outputs.tag }}
