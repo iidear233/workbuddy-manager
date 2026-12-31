@@ -105,7 +105,8 @@ services:
       # 容器里挂到 service 默认写入位置（HOME=/app）；与上面旧路径一起挂 = 兼容新旧版本。
       - ${WB_DESKTOP_NEW_AUTH_HOST:-/dev/null}:/app/.workbuddy/auth
       - ${WB_DESKTOP_NEW_AUTH_GLOBAL_HOST:-/dev/null}:/app/.workbuddy-ai/auth
-      # 默认不挂 docker.sock。仅挂 socket 不会为 ARMv7 镜像补齐 Docker CLI。
+      # 请求日志的账号回填需要通过 Docker CLI 读取网关日志。
+      # 默认不挂 docker.sock；ARMv7 镜像不含 Docker CLI，仅挂 socket 也无法启用此功能。
       # 挂载它等同于授予宿主 root 权限；常规镜像升级在宿主执行 pull 和 up。
       #
       # - /var/run/docker.sock:/var/run/docker.sock
