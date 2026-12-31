@@ -1,0 +1,28 @@
+FROM alpine:3.23
+
+RUN apk add --no-cache bash python3 wget ca-certificates tzdata \
+ && cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
+ && echo Asia/Shanghai > /etc/timezone \
+ && adduser -D -u 10001 -s /bin/bash -h /app app \
+ && mkdir -p /app/scripts /app/auths /app/data /conf \
+ && chown -R app:app /app
+
+WORKDIR /app
+
+COPY armv7/bin/ /app/
+COPY armv7/wb2api-healthcheck.py /app/healthcheck.py
+COPY upstream/login.sh upstream/signin.sh upstream/credit.sh upstream/trial.sh /app/
+COPY upstream/scripts/global_region.py upstream/scripts/task_common.py upstream/scripts/task_runner.py upstream/scripts/school_open_day_2026.py /app/scripts/
+COPY upstream/config.example.json /app/config.json
+
+RUN chmod 755 /app/wb2api /app/signin_bin /app/login /app/credit /app/trial_bin /app/activity_bin \
+      /app/healthcheck.py /app/*.sh /app/scripts/*.py \
+ && sed -i 's/\r$//' /app/*.sh /app/scripts/*.py \
+ && chown -R app:app /app
+
+USER app
+EXPOSE 7863
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD python3 /app/healthcheck.py || exit 1
+
+ENTRYPOINT ["/app/wb2api", "-config", "/app/config.json"]

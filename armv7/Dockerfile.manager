@@ -1,0 +1,57 @@
+FROM python:3.11-slim-bookworm
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    WB_RUN_MODE=docker \
+    WB_MANAGER_HOST=0.0.0.0 \
+    WB_MANAGER_PORT=7864 \
+    WB_INSTALL_DIR=/app \
+    WB_DATA_DIR=/app/data \
+    WB_STATIC_DIR=/app/web/out \
+    WB_AUTH_DIR=/opt/workbuddy2api/auths \
+    WB_UPSTREAM_CONFIG=/opt/workbuddy2api/config.json \
+    WB2API_BASE=http://127.0.0.1:7863 \
+    WB_BASE_PATH="" \
+    WB_MANAGER_REPO=iidear233/workbuddy-manager \
+    WB_SYNC_UPSTREAM=0 \
+    PIP_ONLY_BINARY=:all: \
+    PIP_EXTRA_INDEX_URL=https://www.piwheels.org/simple \
+    PYTHONUSERBASE=/app/.local \
+    TZ=Asia/Shanghai
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl gosu libpq5 tzdata \
+ && rm -rf /var/lib/apt/lists/* \
+ && ln -s /usr/sbin/gosu /usr/local/bin/su-exec \
+ && ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && echo Asia/Shanghai > /etc/timezone
+
+COPY server/requirements.txt /app/server/requirements.txt
+RUN pip install --no-cache-dir --retries 5 --timeout 120 \
+      --index-url https://pypi.org/simple \
+      -r /app/server/requirements.txt \
+ && pip check \
+ && python -c 'import fastapi, httptools, pydantic, psycopg, uvicorn, uvloop, watchfiles, yaml'
+
+WORKDIR /app
+COPY server /app/server
+COPY web/out /app/web/out
+COPY deploy /app/deploy
+COPY .version CHANGELOG.md README.md /app/
+COPY upstream/scripts /app/upstream/scripts
+COPY upstream/config.example.json /app/upstream/config.example.json
+
+RUN groupadd -g 10001 app \
+ && useradd -u 10001 -g app -d /app -s /bin/bash app \
+ && mkdir -p /app/data /app/.local /opt/workbuddy2api/auths \
+ && sed -i 's/\r$//' /app/deploy/docker-entrypoint.sh \
+ && install -m 755 /app/deploy/docker-entrypoint.sh /usr/local/bin/workbuddy-entrypoint \
+ && chown -R 10001:10001 /app /opt/workbuddy2api \
+ && su-exec app test -r /app/.version
+
+ENTRYPOINT ["/usr/local/bin/workbuddy-entrypoint"]
+EXPOSE 7864
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:7864/api/healthz || exit 1
+
+CMD ["python", "-m", "uvicorn", "server.main:app", "--host", "0.0.0.0", "--port", "7864", "--timeout-graceful-shutdown", "20"]

@@ -75,7 +75,7 @@ UPSTREAM_PORT = int(os.environ.get('WB_UPSTREAM_PORT') or 7863)
 UPSTREAM_CONTAINER = os.environ.get('WB2API_CONTAINER') or 'workbuddy2api'
 WB2API_MODE = (os.environ.get('WB2API_MODE') or '').strip().lower() or 'docker'
 MANAGER_PORT = int(os.environ.get('WB_MANAGER_PORT') or 7864)
-MANAGER_REPO = os.environ.get('WB_MANAGER_REPO') or 'ithtelab/workbuddy-manager'
+MANAGER_REPO = os.environ.get('WB_MANAGER_REPO') or 'iidear233/workbuddy-manager'
 
 
 def upstream_health_url() -> str:
