@@ -72,7 +72,8 @@ services:
       WB_RISK_EVENT_RETENTION_DAYS: ${WB_RISK_EVENT_RETENTION_DAYS:-}
       WB_DB_MAINTENANCE_INTERVAL_HOURS: ${WB_DB_MAINTENANCE_INTERVAL_HOURS:-}
       WB_JOURNAL_SIZE_LIMIT: ${WB_JOURNAL_SIZE_LIMIT:-}
-      # ARMv7 管理端不带 Docker CLI；面板更新不负责拉取或重建网关镜像。
+      # 镜像更新模式：拉取并校验 fork 的 ARMv7 预编译镜像，不执行源码更新或 build。
+      WB_UPDATE_MODE: image
       WB2API_CONTAINER: workbuddy2api
       # 首启管理员密码；不设则随机生成并打印到日志（推荐首启后立即改）
       # WB_ADMIN_PASSWORD: "改成你的强密码"
@@ -105,16 +106,11 @@ services:
       # 容器里挂到 service 默认写入位置（HOME=/app）；与上面旧路径一起挂 = 兼容新旧版本。
       - ${WB_DESKTOP_NEW_AUTH_HOST:-/dev/null}:/app/.workbuddy/auth
       - ${WB_DESKTOP_NEW_AUTH_GLOBAL_HOST:-/dev/null}:/app/.workbuddy-ai/auth
-      # 请求日志的账号回填需要通过 Docker CLI 读取网关日志。
-      # 默认不挂 docker.sock；ARMv7 镜像不含 Docker CLI，仅挂 socket 也无法启用此功能。
-      # 挂载它等同于授予宿主 root 权限；常规镜像升级在宿主执行 pull 和 up。
-      #
-      # - /var/run/docker.sock:/var/run/docker.sock
-    # 可选：显式把宿主 docker 组补进容器（入口脚本也会自动处理；若你想用
-    # group_add，按下面两步：宿主取 GID `stat -c '%g' /var/run/docker.sock`
-    # 写进 .env 的 DOCKER_GID，再取消注释）：
-    # group_add:
-    #   - "${DOCKER_GID:-999}"
+      # 可选：挂载 Docker socket 启用面板一键更新预编译镜像（也启用请求日志回填、
+      # 保存配置后自动重载上游）。默认挂 /dev/null 等同于不启用。
+      # 挂载 socket 等同于把宿主 root 权限交给管理端容器；确认部署环境可信后，
+      # 在 .env 设置 WB_DOCKER_SOCKET=/var/run/docker.sock。
+      - ${WB_DOCKER_SOCKET:-/dev/null}:/var/run/docker.sock
     ports:
       # 只监听本机：管理端持有全部账号凭据，必须藏在反向代理之后。
       - "127.0.0.1:7864:7864"
@@ -123,7 +119,8 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 10s
+      # ARMv7 冷启动曾需要约 2 分钟；start_period 太短会让 Compose 依赖判定为 unhealthy。
+      start_period: 180s
 
   workbuddy2api:
     image: ${WB_UPSTREAM_IMAGE:-ghcr.io/iidear233/workbuddy2api:latest-armv7}

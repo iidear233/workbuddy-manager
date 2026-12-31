@@ -13,17 +13,42 @@ ENV PYTHONUNBUFFERED=1 \
     WB2API_BASE=http://127.0.0.1:7863 \
     WB_BASE_PATH="" \
     WB_MANAGER_REPO=iidear233/workbuddy-manager \
+    WB_UPDATE_MODE=image \
     WB_SYNC_UPSTREAM=0 \
     PIP_ONLY_BINARY=:all: \
     PIP_EXTRA_INDEX_URL=https://www.piwheels.org/simple \
     PYTHONUSERBASE=/app/.local \
     TZ=Asia/Shanghai
 
+ARG DOCKER_CLI_VERSION=29.10.2
+ARG DOCKER_CLI_SHA256=56ef82c84d65d5f9e1ab62ace237adf45a0044777cea8556aea94178a0612c5a
+ARG DOCKER_COMPOSE_VERSION=v2.40.3
+ARG DOCKER_COMPOSE_SHA256=66aa2f460820b17aaa71e65b2c70e55eb27c11bdb9816169c322065a5b016d29
+
 RUN apt-get update \
  && apt-get install -y --no-install-recommends curl gosu libpq5 tzdata \
  && rm -rf /var/lib/apt/lists/* \
  && ln -s /usr/sbin/gosu /usr/local/bin/su-exec \
  && ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && echo Asia/Shanghai > /etc/timezone
+
+# 预编译工具只用于镜像更新：Docker CLI（armhf）+ Compose v2（linux/arm/v7）。
+RUN set -eu \
+ && curl -fsSL --retry 5 --retry-delay 2 \
+      "https://download.docker.com/linux/static/stable/armhf/docker-cli_${DOCKER_CLI_VERSION}.tgz" \
+      -o /tmp/docker-cli.tgz \
+ && echo "${DOCKER_CLI_SHA256}  /tmp/docker-cli.tgz" | sha256sum -c - \
+ && tar -xzf /tmp/docker-cli.tgz -C /tmp \
+ && install -m 755 /tmp/bin/docker /usr/local/bin/docker \
+ && rm -rf /tmp/bin /tmp/doc /tmp/docker-cli.tgz \
+ && mkdir -p /usr/local/lib/docker/cli-plugins \
+ && curl -fsSL --retry 5 --retry-delay 2 \
+      "https://github.com/docker/compose/releases/download/${DOCKER_COMPOSE_VERSION}/docker-compose-linux-armv7" \
+      -o /usr/local/lib/docker/cli-plugins/docker-compose \
+ && echo "${DOCKER_COMPOSE_SHA256}  /usr/local/lib/docker/cli-plugins/docker-compose" \
+      | sha256sum -c - \
+ && chmod 755 /usr/local/lib/docker/cli-plugins/docker-compose \
+ && /usr/local/bin/docker --version \
+ && /usr/local/bin/docker compose version
 
 COPY server/requirements.txt /app/server/requirements.txt
 RUN pip install --no-cache-dir --retries 5 --timeout 120 \
@@ -51,7 +76,7 @@ RUN groupadd -g 10001 app \
 ENTRYPOINT ["/usr/local/bin/workbuddy-entrypoint"]
 EXPOSE 7864
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=180s --retries=3 \
     CMD curl -fsS http://127.0.0.1:7864/api/healthz || exit 1
 
 CMD ["python", "-m", "uvicorn", "server.main:app", "--host", "0.0.0.0", "--port", "7864", "--timeout-graceful-shutdown", "20"]

@@ -490,7 +490,8 @@ location /workbuddy-manager/ {
 这个 fork 的“设置 → 系统更新”检查 `iidear233/workbuddy-manager` 的 Releases。
 Actions 每 6 小时检查一次上游正式版；发现新版本时会验证上游 tar.gz 的 SHA-256，
 将 fork 更新器默认指向本 fork，重新生成带校验和的 ARMv7 兼容发布包并发布到 fork。
-因此网页的一键更新仍使用原有更新流程，账号授权、配置和数据目录保留。
+ARMv7 容器镜像默认启用预编译镜像更新模式（`WB_UPDATE_MODE=image`），账号授权、
+配置和数据目录保留；未启用 Docker socket 时仍可在宿主机执行 pull + `up -d --no-build`。
 
 ARMv7 容器镜像由同一工作流在 GitHub-hosted runner 上交叉构建，不在低配服务器上编译：
 
@@ -501,13 +502,20 @@ ghcr.io/iidear233/workbuddy2api:<版本>-armv7
 ghcr.io/iidear233/workbuddy2api:latest-armv7
 ```
 
-建议先用版本 tag 验证，再选择滚动 tag。Docker 部署的镜像更新需要在宿主机拉取并重建容器；
-Manager 面板的源码更新按钮不会替换 GHCR 镜像，容器重建也会丢弃容器可写层中的源码改动。
-使用完整 Compose 时，fork 的 `docker-compose.full.yml` 默认指向 `latest-armv7`；升级后执行：
+建议固定版本 tag。ARMv7 管理端镜像内置 `WB_UPDATE_MODE=image`，完整的
+`docker-compose.full.yml` 支持两种升级方式：
+
+1. **面板一键更新（推荐，需要 Docker socket）**：在 `.env` 设置
+   `WB_DOCKER_SOCKET=/var/run/docker.sock` 并重建管理端。之后在「设置 → 系统更新」
+   点击「全部更新」，管理端会启动一次性辅助容器，拉取并校验收到的
+   `<版本>-armv7` 镜像，更新 `.env` 中的镜像标签、执行 `up -d --no-build`
+   重建目标容器；只有管理端和网关都恢复健康才写入成功，失败会恢复旧镜像标签并回滚。
+   这条路径不下载源码包、不执行 pip 或 Docker build。
+2. **宿主机手动更新**：不挂 Docker socket 时（默认），在宿主机执行：
 
 ```bash
 docker compose -f docker-compose.full.yml pull
-docker compose -f docker-compose.full.yml up -d
+docker compose -f docker-compose.full.yml up -d --no-build
 ```
 
 可在 `.env` 中将 `WB_MANAGER_IMAGE` 和 `WB_UPSTREAM_IMAGE` 固定为同一版本的
