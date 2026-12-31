@@ -1762,15 +1762,16 @@ class BundledUpstreamAssetsTest(unittest.TestCase):
         self.assertNotIn('ports', up, '7863 不该发布到宿主，同网络访问即可')
         self.assertIn('condition', up.get('depends_on', {}).get('workbuddy-manager', {}),
                       '上游要等管理端健康后再起：config.json 由管理端首次生成')
-        for vol in mgr['volumes']:
-            self.assertNotIn('docker.sock', str(vol),
-                             '本文件的卖点是不交出宿主 root，不能挂 socket')
+        socket_volumes = [str(vol) for vol in mgr['volumes'] if 'docker.sock' in str(vol)]
+        self.assertEqual(
+            socket_volumes,
+            ['${WB_DOCKER_SOCKET:-/dev/null}:/var/run/docker.sock'],
+            'Docker socket 只能通过显式环境变量开启（默认 /dev/null），不能默认交出宿主 root',
+        )
+        self.assertEqual(mgr['environment'].get('WB_UPDATE_MODE'), 'image',
+                         'ARMv7 管理端应启用预编译镜像更新模式')
         text = (_ROOT / 'docker-compose.full.yml').read_text(encoding='utf-8')
-        self.assertIn('# - /var/run/docker.sock:/var/run/docker.sock', text,
-                      '缺少 docker.sock 的显式开启模板：full compose 用户遇到账号回填'
-                      '读不到 docker 时无处下手')
-        self.assertIn('# group_add:', text, '缺少 group_add 的注释模板')
-        self.assertIn('${DOCKER_GID:-999}', text,
-                      'group_add 模板要用 DOCKER_GID 变量，不能写死 999')
-        self.assertIn('账号回填', text,
-                      '注释里要说明挂 socket 能恢复账号回填')
+        self.assertIn('WB_DOCKER_SOCKET', text,
+                      '缺少 docker.sock 的显式开启说明')
+        self.assertIn('宿主 root 权限交给管理端', text,
+                      '注释必须说明启用 socket 的权限风险')
