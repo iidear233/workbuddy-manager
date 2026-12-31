@@ -1,4 +1,4 @@
-FROM alpine:3.20
+FROM alpine:3.23
 
 RUN apk add --no-cache bash python3 wget ca-certificates tzdata \
  && cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
@@ -9,13 +9,14 @@ RUN apk add --no-cache bash python3 wget ca-certificates tzdata \
 
 WORKDIR /app
 
-COPY armv7/wb2api-armv7 /app/wb2api
+COPY armv7/bin/ /app/
 COPY armv7/wb2api-healthcheck.py /app/healthcheck.py
-COPY upstream/login.sh upstream/signin.sh upstream/credit.sh upstream/trial.sh upstream/acct.sh /app/
+COPY upstream/login.sh upstream/signin.sh upstream/credit.sh upstream/trial.sh /app/
 COPY upstream/scripts/global_region.py upstream/scripts/task_common.py upstream/scripts/task_runner.py upstream/scripts/school_open_day_2026.py /app/scripts/
 COPY upstream/config.example.json /app/config.json
 
-RUN chmod 755 /app/wb2api /app/healthcheck.py /app/*.sh /app/scripts/*.py \
+RUN chmod 755 /app/wb2api /app/signin_bin /app/login /app/credit /app/trial_bin /app/activity_bin \
+      /app/healthcheck.py /app/*.sh /app/scripts/*.py \
  && sed -i 's/\r$//' /app/*.sh /app/scripts/*.py \
  && chown -R app:app /app
 

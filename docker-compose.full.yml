@@ -1,8 +1,9 @@
 # WorkBuddy —— 管理端 + 上游，一条命令起全套
 #
 # 用法：
-#   1) docker compose -f docker-compose.full.yml up -d
-#   2) 浏览器打开 http://<服务器IP>:7864
+#   1) docker-compose -f docker-compose.full.yml up -d --no-build（新版使用 docker compose）
+#   2) 默认仅监听服务器回环地址 http://127.0.0.1:7864，远程访问需反向代理或 SSH 隧道。
+#   3) 升级两个 ARMv7 镜像：先用同一配置执行 pull，再重复第 1 步。
 #      首启未设 WB_ADMIN_PASSWORD 时，随机密码打印在容器日志：
 #      docker compose -f docker-compose.full.yml logs workbuddy-manager | grep -A2 密码
 #
@@ -16,7 +17,7 @@
 # 与 docker-compose.yml 的区别（选一个用，不要混）：
 #   · docker-compose.yml        只起管理端，上游由你自己部署（源码形态，可用容器内
 #                               的一键更新维护）。适合已有上游、或要跑多个分组池的人。
-#   · docker-compose.full.yml   **本文件**：管理端 + 上游各一个容器，全部用官方镜像，
+#   · docker-compose.full.yml   **本文件**：管理端 + 上游各一个容器，使用 fork 的 ARMv7 预编译镜像，
 #                               不需要在宿主机准备上游源码、不需要 chown、不需要挂
 #                               docker.sock。适合 NAS / 群晖 / 只想要「拉镜像即用」的人。
 #
@@ -33,6 +34,8 @@
 # 注意：本文件要求数据根是**宿主目录**（bind mount），不能用命名卷 ——
 # 上游服务挂的是 `${WB_DATA_VOLUME}/workbuddy2api` 这个子路径，命名卷不支持子路径。
 
+# 兼容独立版 docker-compose 1.25 的健康检查与启动依赖。
+version: '2.4'
 services:
   workbuddy-manager:
     image: ${WB_MANAGER_IMAGE:-ghcr.io/iidear233/workbuddy-manager:latest-armv7}
@@ -69,9 +72,7 @@ services:
       WB_RISK_EVENT_RETENTION_DAYS: ${WB_RISK_EVENT_RETENTION_DAYS:-}
       WB_DB_MAINTENANCE_INTERVAL_HOURS: ${WB_DB_MAINTENANCE_INTERVAL_HOURS:-}
       WB_JOURNAL_SIZE_LIMIT: ${WB_JOURNAL_SIZE_LIMIT:-}
-      # 容器名，供依赖 docker 的功能定位上游。本文件默认不挂 docker.sock，
-      # 这些功能会如实降级；需要账号回填 / 自动重载上游 / 一键更新时按下方
-      # volumes 的注释显式开启 socket。
+      # ARMv7 管理端不带 Docker CLI；面板更新不负责拉取或重建网关镜像。
       WB2API_CONTAINER: workbuddy2api
       # 首启管理员密码；不设则随机生成并打印到日志（推荐首启后立即改）
       # WB_ADMIN_PASSWORD: "改成你的强密码"
@@ -104,15 +105,8 @@ services:
       # 容器里挂到 service 默认写入位置（HOME=/app）；与上面旧路径一起挂 = 兼容新旧版本。
       - ${WB_DESKTOP_NEW_AUTH_HOST:-/dev/null}:/app/.workbuddy/auth
       - ${WB_DESKTOP_NEW_AUTH_GLOBAL_HOST:-/dev/null}:/app/.workbuddy-ai/auth
-      # docker 控制套接字：**默认不挂**（opt-in）。
-      #
-      # 挂了它，容器内的管理端才能读上游日志并重建上游容器 —— 也就是
-      # 「请求日志的账号回填」、保存设置后自动重载上游、界面一键更新这些功能。
-      # 不挂时这些功能会如实降级：账号列保持空白，其余功能不受影响。
-      #
-      # 安全性：挂 docker.sock 等于把宿主 root 权限交给本容器，所以不默认开启。
-      # 需要时取消下一行的注释并重建容器即可（入口脚本会自动把 socket 的属组
-      # 授予业务进程，不必手工填 DOCKER_GID）：
+      # 默认不挂 docker.sock。仅挂 socket 不会为 ARMv7 镜像补齐 Docker CLI。
+      # 挂载它等同于授予宿主 root 权限；常规镜像升级在宿主执行 pull 和 up。
       #
       # - /var/run/docker.sock:/var/run/docker.sock
     # 可选：显式把宿主 docker 组补进容器（入口脚本也会自动处理；若你想用

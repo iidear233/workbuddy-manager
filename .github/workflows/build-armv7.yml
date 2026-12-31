@@ -23,7 +23,8 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
       version: ${{ steps.release.outputs.version }}
       mirror: ${{ steps.release.outputs.mirror }}
-      build: ${{ steps.release.outputs.build }}
+      registry: ${{ steps.release.outputs.registry }}
+      build: ${{ steps.images.outputs.build }}
     steps:
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
@@ -55,18 +56,9 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null
-          has_armv7() {
-            docker buildx imagetools inspect "$1" 2>/dev/null \
-              | grep -Eq 'linux/arm.*v7|linux/arm/v7'
-          }
-          BUILD=false
-          if ! has_armv7 "ghcr.io/${OWNER}/workbuddy-manager:${VERSION}-armv7" \
-             || ! has_armv7 "ghcr.io/${OWNER}/workbuddy2api:${VERSION}-armv7"; then
-            BUILD=true
-          fi
-          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          UPSTREAM_ID="$(jq -er '.body | capture("<!--\\s*upstream-id:\\s*(?<id>[0-9a-f]{64})\\s*-->").id' <<< "$RELEASE_JSON")"
+          echo "upstream_id=$UPSTREAM_ID" >> "$GITHUB_OUTPUT"
+          echo "registry=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
 
           MIRROR=true
           if FORK_RELEASE="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2>/dev/null)"; then
@@ -86,6 +78,47 @@ jobs:
           fi
           echo "mirror=$MIRROR" >> "$GITHUB_OUTPUT"
 
+      - name: Check published ARMv7 images
+        id: images
+        env:
+          REGISTRY: ${{ steps.release.outputs.registry }}
+          VERSION: ${{ steps.release.outputs.version }}
+          UPSTREAM_ID: ${{ steps.release.outputs.upstream_id }}
+          MODE: detect
+        run: &check_images |
+          set -euo pipefail
+          # 单平台 manifest 的默认文本不含平台；从镜像配置读取架构和网关标记。
+          image_digest() {
+            docker buildx imagetools inspect "$REGISTRY/$1:$2" --format '{{json .}}' \
+              | jq -er --arg name "$1" --arg id "$UPSTREAM_ID" '
+                  select(.image.os == "linux" and .image.architecture == "arm" and .image.variant == "v7")
+                  | select($name != "workbuddy2api" or .image.config.Labels["dev.workbuddy.upstream-id"] == $id)
+                  | .manifest.digest | select(test("^sha256:[0-9a-f]{64}$"))'
+          }
+          invalid_image() {
+            if [[ "$MODE" == detect ]]; then
+              echo "build=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::Missing or mismatched ARMv7 image: $1"
+            exit 1
+          }
+          images=(workbuddy-manager workbuddy2api)
+          declare -A digests
+          for image in "${images[@]}"; do
+            digests[$image]="$(image_digest "$image" "${VERSION}-armv7")" || invalid_image "$image:${VERSION}-armv7"
+          done
+          # 两个版本镜像都通过后才移动 latest，按已验证的 digest 打标，不创建额外索引。
+          for image in "${images[@]}"; do
+            if [[ "$MODE" == promote ]]; then
+              docker buildx imagetools create --prefer-index=false \
+                --tag "$REGISTRY/$image:latest-armv7" "$REGISTRY/$image@${digests[$image]}"
+            fi
+            latest="$(image_digest "$image" latest-armv7)" || invalid_image "$image:latest-armv7"
+            [[ "$latest" == "${digests[$image]}" ]] || invalid_image "$image:latest-armv7"
+          done
+          echo "build=false" >> "$GITHUB_OUTPUT"
+
   build:
     needs: detect
     if: needs.detect.outputs.mirror == 'true' || needs.detect.outputs.build == 'true'
@@ -99,6 +132,7 @@ jobs:
           persist-credentials: false
 
       - name: Download, verify, and adapt upstream release package
+        id: package
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.detect.outputs.tag }}
@@ -115,7 +149,7 @@ jobs:
             echo "::error::Upstream release package SHA-256 mismatch"
             exit 1
           fi
-          python3 - "$ASSET" "$TAG" <<'PY'
+          python3 -I - "$ASSET" "$TAG" <<'PY'
           import pathlib
           import sys
           import tarfile
@@ -146,14 +180,16 @@ jobs:
             exit 1
           fi
           test -f release/upstream/go.mod
-          if ! grep -Eq '^[0-9a-f]{64}$' release/upstream/.upstream-id; then
+          UPSTREAM_ID="$(< release/upstream/.upstream-id)"
+          if [[ ! "$UPSTREAM_ID" =~ ^[0-9a-f]{64}$ ]]; then
             echo "::error::Invalid upstream source identifier"
             exit 1
           fi
           mkdir -p release/armv7
           cp armv7/wb2api-healthcheck.py release/armv7/wb2api-healthcheck.py
+          cp docker-compose.full.yml release/docker-compose.full.yml
           echo "Verified $ASSET ($ACTUAL)"
-          python3 - <<'PY'
+          python3 -I - <<'PY'
           from pathlib import Path
           paths = [
               Path('release/deploy/update.py'),
@@ -167,8 +203,14 @@ jobs:
               if text.count(old) != 1:
                   raise SystemExit(f'{path}: expected exactly one upstream repo default')
               path.write_text(text.replace(old, new), encoding='utf-8')
+          # ARMv7 使用镜像的 libpq5；更新时也要使用相同的依赖，不能回退到现场编译。
+          req = Path('release/server/requirements.txt')
+          text = req.read_text(encoding='utf-8')
+          if text.count('psycopg[binary]>=') != 1:
+              raise SystemExit('Check ARMv7 psycopg requirements against the upstream release')
+          req.write_text(text.replace('psycopg[binary]>=', 'psycopg>='), encoding='utf-8')
           PY
-          python3 -m compileall -q release/server release/deploy
+          python3 -I -X pycache_prefix="$RUNNER_TEMP/pycache" -m compileall -q release/server release/deploy
 
           STAGE="workbuddy-manager-${TAG}"
           mkdir "package/${STAGE}"
@@ -179,26 +221,103 @@ jobs:
           echo "$FORK_SHA  ${ASSET}" > release-assets/SHA256SUMS
 
           gh api "repos/ithtelab/workbuddy-manager/releases/tags/${TAG}" --jq .body > release-notes.md
-          python3 - "$FORK_SHA" "$ASSET" "$TAG" <<'PY'
+          python3 -I - "$FORK_SHA" "$ASSET" "$TAG" <<'PY'
           import re, sys
           from pathlib import Path
           digest, asset, tag = sys.argv[1:]
           path = Path('release-notes.md')
           text = path.read_text(encoding='utf-8')
-          text = re.sub(r'(?ms)^### 产物校验.*?(?=^<!-- upstream-id:|^---\s*$|\Z)', '', text)
-          text = re.sub(r'(?ms)^ZIP 和 Windows 安装器的 SHA-256 如下。\s*```.*?```\s*', '', text)
-          text = re.sub(
-              r'(?m)^请从 \[官方发布页\].*$',
-              f'请从 [本 fork 发布页](https://github.com/iidear233/workbuddy-manager/releases/tag/{tag}) 下载 ARMv7 兼容包。此重打包版本不附带上游签名文件；更新器会核对 GitHub asset 的文件大小和 SHA-256。请勿关闭完整性校验。',
-              text,
-          )
-          if '另附 `.tar.gz.sig`' in text or 'ZIP 和 Windows 安装器的 SHA-256 如下。' in text:
-              raise SystemExit('Upstream-only signature or asset notes remain in fork release notes')
-          text += (f'\n\n---\n\n### ARMv7 fork package SHA-256\n\n'
-                   f'```\n{digest}  {asset}\n```\n')
-          path.write_text(text, encoding='utf-8')
+          source_id = Path('release/upstream/.upstream-id').read_text().strip()
+          if re.findall(r'<!--\s*upstream-id:\s*([0-9a-f]{64})\s*-->', text) != [source_id]:
+              raise SystemExit('Release notes and archived upstream identifier disagree')
+          # 保留更新内容和升级提醒，替换上游独有的下载、校验和安装说明。
+          changelog, sep, _ = text.partition('### 产物校验')
+          if not sep:
+              raise SystemExit('Check the upstream release notes format before repackaging')
+          changelog = re.sub(r'Windows 安装版请[^。\n]*。', '', changelog)
+          changelog = re.sub(r'\s*---\s*\Z', '', changelog)
+          notes = (f'{changelog.rstrip()}\n\n---\n\n### ARMv7 容器升级\n\n'
+                   '保留原数据目录和环境变量，使用 docker-compose.full.yml 依次执行 '
+                   '`docker-compose -f docker-compose.full.yml pull` 和 '
+                   '`docker-compose -f docker-compose.full.yml up -d --no-build`。'
+                   '面板更新不会替换容器镜像。\n\n'
+                   f'### 产物校验（sha256）\n\n```\n{digest}  {asset}\n```\n\n'
+                   f'<!-- upstream-id: {source_id} -->\n')
+          path.write_text(notes, encoding='utf-8')
           PY
+          echo "upstream_id=$UPSTREAM_ID" >> "$GITHUB_OUTPUT"
           echo "Verified upstream digest and created fork package ($FORK_SHA)"
+
+      - name: Set up Go
+        if: needs.detect.outputs.build == 'true'
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: release/upstream/go.mod
+          cache-dependency-path: release/upstream/go.sum
+
+      - name: Cross-compile workbuddy2api for ARMv7
+        if: needs.detect.outputs.build == 'true'
+        working-directory: release/upstream
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: arm
+          GOARM: '7'
+        run: |
+          set -euo pipefail
+          mkdir -p ../armv7/bin
+          go mod download
+          go mod verify
+          for pair in server:wb2api signin:signin_bin login:login credit:credit trial:trial_bin activity:activity_bin; do
+            go build -mod=readonly -trimpath -ldflags='-s -w' -o "../armv7/bin/${pair#*:}" "./cmd/${pair%:*}"
+          done
+
+      - name: Set up QEMU and Buildx
+        if: needs.detect.outputs.build == 'true'
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push workbuddy2api ARMv7 image
+        if: needs.detect.outputs.build == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: release
+          file: armv7/Dockerfile.wb2api
+          platforms: linux/arm/v7
+          tags: ${{ needs.detect.outputs.registry }}/workbuddy2api:${{ needs.detect.outputs.version }}-armv7
+          labels: dev.workbuddy.upstream-id=${{ steps.package.outputs.upstream_id }}
+          provenance: false
+          cache-from: type=gha,scope=workbuddy2api-armv7
+          cache-to: type=gha,scope=workbuddy2api-armv7,mode=max
+          push: true
+
+      - name: Build and push Manager ARMv7 image
+        if: needs.detect.outputs.build == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: release
+          file: armv7/Dockerfile.manager
+          platforms: linux/arm/v7
+          tags: ${{ needs.detect.outputs.registry }}/workbuddy-manager:${{ needs.detect.outputs.version }}-armv7
+          provenance: false
+          cache-from: type=gha,scope=manager-armv7
+          cache-to: type=gha,scope=manager-armv7,mode=max
+          push: true
+
+      - name: Verify ARMv7 images before publishing the release
+        env:
+          REGISTRY: ${{ needs.detect.outputs.registry }}
+          VERSION: ${{ needs.detect.outputs.version }}
+          UPSTREAM_ID: ${{ steps.package.outputs.upstream_id }}
+          MODE: ${{ needs.detect.outputs.build == 'true' && 'promote' || 'verify' }}
+        run: *check_images
 
       - name: Mirror adapted release into this fork
         if: needs.detect.outputs.mirror == 'true'
@@ -218,86 +337,6 @@ jobs:
               --latest --notes-file release-notes.md "release-assets/${ASSET}" release-assets/SHA256SUMS
           fi
           echo "Published adapted source package $TAG in $GITHUB_REPOSITORY"
-
-      - name: Set up Go
-        if: needs.detect.outputs.build == 'true'
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          go-version-file: release/upstream/go.mod
-          cache-dependency-path: release/upstream/go.sum
-
-      - name: Cross-compile workbuddy2api for ARMv7
-        if: needs.detect.outputs.build == 'true'
-        working-directory: release/upstream
-        env:
-          CGO_ENABLED: '0'
-          GOOS: linux
-          GOARCH: arm
-          GOARM: '7'
-        run: go build -trimpath -ldflags='-s -w' -o ../armv7/wb2api-armv7 ./cmd/server
-
-      - name: Set up QEMU and Buildx
-        if: needs.detect.outputs.build == 'true'
-        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
-
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-        if: needs.detect.outputs.build == 'true'
-
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        if: needs.detect.outputs.build == 'true'
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push workbuddy2api ARMv7 image
-        if: needs.detect.outputs.build == 'true'
-        env:
-          OWNER: ${{ github.repository_owner }}
-          VERSION: ${{ needs.detect.outputs.version }}
-        run: |
-          set -euo pipefail
-          OWNER="${OWNER,,}"
-          docker buildx build --platform linux/arm/v7 \
-            -f armv7/Dockerfile.wb2api \
-            -t "ghcr.io/${OWNER}/workbuddy2api:${VERSION}-armv7" \
-            -t "ghcr.io/${OWNER}/workbuddy2api:latest-armv7" \
-            --provenance=false --cache-from type=gha,scope=workbuddy2api-armv7 \
-            --cache-to type=gha,scope=workbuddy2api-armv7,mode=max --push release
-
-      - name: Build and push Manager ARMv7 image
-        if: needs.detect.outputs.build == 'true'
-        env:
-          OWNER: ${{ github.repository_owner }}
-          VERSION: ${{ needs.detect.outputs.version }}
-        run: |
-          set -euo pipefail
-          OWNER="${OWNER,,}"
-          mkdir -p release/armv7
-          cp armv7/Dockerfile.manager release/armv7/Dockerfile.manager
-          cp armv7/wb2api-healthcheck.py release/armv7/wb2api-healthcheck.py
-          docker buildx build --platform linux/arm/v7 \
-            -f armv7/Dockerfile.manager \
-            -t "ghcr.io/${OWNER}/workbuddy-manager:${VERSION}-armv7" \
-            -t "ghcr.io/${OWNER}/workbuddy-manager:latest-armv7" \
-            --provenance=false --cache-from type=gha,scope=manager-armv7 \
-            --cache-to type=gha,scope=manager-armv7,mode=max --push release
-
-      - name: Verify ARMv7 manifests
-        if: needs.detect.outputs.build == 'true'
-        env:
-          OWNER: ${{ github.repository_owner }}
-          VERSION: ${{ needs.detect.outputs.version }}
-        run: |
-          set -euo pipefail
-          OWNER="${OWNER,,}"
-          for image in workbuddy-manager workbuddy2api; do
-            docker buildx imagetools inspect "ghcr.io/${OWNER}/${image}:${VERSION}-armv7" \
-              | grep -E 'linux/arm.*v7|linux/arm/v7' || {
-                echo "::error::${image} manifest does not show ARMv7"
-                exit 1
-              }
-          done
 
       - name: Summary
         env:
